@@ -1,0 +1,60 @@
+# Default experiment configuration
+# Override via CLI: python scripts/run_pipeline.py model.hidden_dim=128
+
+experiment_name: ${now:%Y%m%d_%H%M}_stgnn
+seed: 42
+
+data:
+  raw_dir: data/raw
+  processed_dir: data/processed
+  external_dir: data/external
+  splits_dir: data/splits
+  output_dir: outputs
+  months_train:
+    - "202503"
+    - "202504"
+    - "202505"
+  months_val: []
+  months_test: []
+  crs_geographic: "EPSG:4326"
+  crs_projected: "EPSG:32618"
+  chunk_size: 500000
+  min_trip_seconds: 60
+  split_train: ["2025-03-01", "2025-04-15"]
+  split_val: ["2025-04-16", "2025-04-22"]
+  split_test: ["2025-04-23", "2025-04-30"]
+
+features:
+  use_weather: true  # set false for "no-weather" ablation study
+  agg_freq: "1h"
+  lags: [1, 2, 3, 24, 168]
+  knn_k: 5
+  adaptive_knn: false
+  poi_types: ["subway"]
+  station_buffer_m: 1000
+
+model:
+  node_feat_dim: 18
+  hidden_dim: 64            # 128 → 64 (Phase 3: cut params 474K→~100K to fix overfit)
+  num_layers: 2             # 4 → 2 (shallower, fewer params)
+  T_in: 12
+  T_out: 1
+  kernel_size: 3
+  dropout: 0.4              # 0.2 → 0.4 (stronger regularization for small data)
+  lr: 0.001                 # 0.0005 → 0.001 (smaller model can use larger LR)
+  weight_decay: 0.0001      # 1e-5 → 1e-4 (stronger L2 to fight overfit)
+  adj_smoothness_lambda: 0  # 0.01 → 0 (causes instability when model isn't converged)
+  batch_size: 262          # = num_stations, auto-detected from edge_index
+  max_epochs: 200
+  patience: 50             # 30 → 50 (give smaller model more time to converge)
+
+vrp:
+  vehicle_capacity: 25
+  num_vehicles: 5
+  n_depots: 3
+  depot_method: "capacity_weighted"
+  deficit_threshold: 3
+  time_limit_seconds: 300
+  cost_per_bike_km: 1.0
+  first_solution_strategy: "PATH_CHEAPEST_ARC"
+  local_search_metaheuristic: "GUIDED_LOCAL_SEARCH"
