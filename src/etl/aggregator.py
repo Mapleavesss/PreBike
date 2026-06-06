@@ -109,3 +109,48 @@ class HourlyAggregator:
 
         logger.info(f"Extracted {len(meta)} unique stations")
         return meta
+
+    @staticmethod
+    def build_od_features(
+        df: pd.DataFrame,
+        top_k: int = 5,
+    ) -> pd.DataFrame:
+        """Build per-station top-K destination flow features from trip data.
+
+        For each station, computes its top-K most frequent destination stations
+        by trip count, returning the flow volume to each as a node feature.
+
+        Args:
+            df: Raw trip DataFrame with 'start_station_id', 'end_station_id'.
+            top_k: Number of top destination stations per origin.
+
+        Returns:
+            DataFrame with columns: station_id, od_flow_1 .. od_flow_{top_k}.
+            Flow values are normalized by the station's total outgoing trips.
+        """
+        # Aggregate OD pairs
+        od = (
+            df.groupby(["start_station_id", "end_station_id"])
+            .size()
+            .reset_index(name="count")
+        )
+
+        results = []
+        for station_id, group in od.groupby("start_station_id"):
+            top = group.nlargest(top_k, "count")
+            row = {"station_id": station_id}
+            total = top["count"].sum()
+            for rank in range(top_k):
+                if rank < len(top):
+                    row[f"od_flow_{rank + 1}"] = (
+                        top.iloc[rank]["count"] / total if total > 0 else 0.0
+                    )
+                else:
+                    row[f"od_flow_{rank + 1}"] = 0.0
+            results.append(row)
+
+        result_df = pd.DataFrame(results)
+        logger.info(
+            f"OD features built: {len(result_df)} stations, top_k={top_k}"
+        )
+        return result_df

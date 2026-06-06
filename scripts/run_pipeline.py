@@ -58,8 +58,8 @@ from src.visualization.routes import plot_vrp_routes_matplotlib
 logger = setup_logging(__name__)
 
 
-def run_etl(data_cfg) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Step 1-2: Parse, clean, aggregate trips. Returns hourly demand + station metadata."""
+def run_etl(data_cfg) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Step 1-2: Parse, clean, aggregate trips. Returns hourly, station_meta, trips_df."""
     logger.info("=" * 60)
     logger.info("STEP 1-2: ETL Pipeline")
 
@@ -97,7 +97,7 @@ def run_etl(data_cfg) -> tuple[pd.DataFrame, pd.DataFrame]:
     hourly.to_parquet(processed_dir / "trips_hourly.parquet")
 
     logger.info(f"ETL complete: {len(hourly):,} hourly records, {len(station_meta)} stations")
-    return hourly, station_meta
+    return hourly, station_meta, df
 
 
 def run_weather_merge(
@@ -152,6 +152,107 @@ def run_weather_merge(
                 f"total shape: {hourly_with_weather.shape}")
 
     return hourly_with_weather
+
+
+def run_poi_od_features(
+    hourly: pd.DataFrame,
+    trips_df: pd.DataFrame,
+    station_meta: pd.DataFrame,
+    feat_cfg,
+    data_cfg,
+) -> pd.DataFrame:
+    """Step 2c: Add POI distance features and OD flow features.
+
+    Merged BEFORE time-based split so these features are available in all splits.
+    Uses Haversine distance for POI (fast, no OSMnx download needed at runtime).
+    Calls HourlyAggregator.build_od_features() for top-K destination flows.
+
+    Returns:
+        hourly DataFrame with new POI and OD columns added.
+    """
+    logger.info("=" * 60)
+    logger.info("STEP 2c: POI + OD Feature Merge")
+
+    from src.utils.geo import haversine_distance
+    from ..src.etl.aggregator import HourlyAggregator
+
+    station_ids = station_meta["station_id"].unique()
+
+    # ── POI features: distance from each station to nearest POI of each type ──
+    # Use pre-defined POI coordinates (no OSMnx download at runtime)
+    POI_COORDS = {
+        "subway": [
+            ("Exchange Place", 40.7165, -74.0333),
+            ("Journal Square", 40.7323, -74.0635),
+            ("Grove Street", 40.7193, -74.0431),
+            ("Newport", 40.7262, -74.0350),
+            ("Harborside", 40.7213, -74.0365),
+        ],
+        "park": [
+            ("Liberty State Park", 40.6893, -74.0560),
+            ("Van Vorst Park", 40.7189, -74.0467),
+            ("Hamilton Park", 40.7267, -74.0415),
+            ("Lincoln Park", 40.7254, -74.0835),
+            ("Berry Lane Park", 40.7161, -74.0610),
+        ],
+        "bus_stop": [
+            ("JSQ Bus Terminal", 40.7327, -74.0639),
+            ("Newport Centre Mall", 40.7271, -74.0347),
+            ("Hoboken Terminal", 40.7368, -74.0318),
+        ],
+    }
+
+    poi_rows = []
+    for poi_type in feat_cfg.get("poi_types", ["subway"]):
+        if poi_type not in POI_COORDS:
+            logger.warning(f"No coordinates defined for POI type: {poi_type}")
+            continue
+        pois = POI_COORDS[poi_type]
+        for _, row in station_meta.iterrows():
+            station_id = row["station_id"]
+            min_dist = min(
+                haversine_distance(row["lat"], row["lng"], poi_lat, poi_lng)
+                for _, poi_lat, poi_lng in pois
+            )
+            poi_rows.append({
+                "station_id": station_id,
+                "poi_type": poi_type,
+                "dist_to_poi_m": round(min_dist, 1),
+            })
+
+    poi_df = pd.DataFrame(poi_rows)
+    logger.info(f"POI distances computed: {len(poi_df)} rows, "
+                f"types={feat_cfg.get('poi_types', [])}")
+
+    # Merge POI features into hourly: one column per POI type
+    for poi_type in feat_cfg.get("poi_types", []):
+        type_dists = poi_df[poi_df["poi_type"] == poi_type][["station_id", "dist_to_poi_m"]]
+        col_name = f"dist_{poi_type}_m"
+        hourly = hourly.merge(
+            type_dists.rename(columns={"dist_to_poi_m": col_name}),
+            on="station_id", how="left",
+        )
+        # Fill missing with median
+        if col_name in hourly.columns:
+            median_val = hourly[col_name].median()
+            hourly[col_name] = hourly[col_name].fillna(median_val)
+            logger.info(f"  Added {col_name}: mean={hourly[col_name].mean():.0f}m, "
+                        f"median={median_val:.0f}m")
+
+    # ── OD flow features ──
+    od_top_k = feat_cfg.get("od_top_k", 5)
+    od_df = HourlyAggregator.build_od_features(trips_df, top_k=od_top_k)
+    for k in range(1, od_top_k + 1):
+        col = f"od_flow_{k}"
+        if col in od_df.columns:
+            hourly = hourly.merge(
+                od_df[["station_id", col]], on="station_id", how="left"
+            )
+            hourly[col] = hourly[col].fillna(0.0)
+    logger.info(f"OD flow features added: {od_top_k} columns")
+
+    logger.info(f"POI + OD merge complete: {len(hourly.columns)} total columns")
+    return hourly
 
 
 def run_feature_engineering(
@@ -567,10 +668,10 @@ def main(cfg: DictConfig):
     output_dir = Path(cfg.data.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    pbar = tqdm(total=9, desc="Pipeline", unit="step", ncols=80)
+    pbar = tqdm(total=10, desc="Pipeline", unit="step", ncols=80)
 
     # Step 1-2: ETL
-    hourly, station_meta = run_etl(cfg.data)
+    hourly, station_meta, trips_df = run_etl(cfg.data)
     pbar.update(1)
 
     # Step 2b: Weather merge
@@ -578,6 +679,10 @@ def main(cfg: DictConfig):
         hourly = run_weather_merge(hourly, cfg.data)
     else:
         logger.info("Weather features disabled (use_weather=false). Skipping weather merge.")
+    pbar.update(1)
+
+    # Step 2c: POI + OD features (Phase 3.1)
+    hourly = run_poi_od_features(hourly, trips_df, station_meta, cfg.features, cfg.data)
     pbar.update(1)
 
     # Step 3: Feature engineering + KNN

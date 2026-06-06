@@ -30,11 +30,12 @@ features:
   lags: [1, 2, 3, 24, 168]
   knn_k: 5
   adaptive_knn: false
-  poi_types: ["subway"]
+  poi_types: ["subway", "park", "bus_stop"]  # expanded for Phase 3.1
   station_buffer_m: 1000
+  od_top_k: 5  # Phase 3.1: top-K destination flow features per station
 
 model:
-  node_feat_dim: 18
+  node_feat_dim: 18           # auto-detected from graph data (18 + POI + OD features)
   hidden_dim: 64            # 128 → 64 (Phase 3: cut params 474K→~100K to fix overfit)
   num_layers: 2             # 4 → 2 (shallower, fewer params)
   T_in: 12
