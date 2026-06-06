@@ -174,7 +174,6 @@ def run_poi_od_features(
     logger.info("STEP 2c: POI + OD Feature Merge")
 
     from src.utils.geo import haversine_distance
-    from ..src.etl.aggregator import HourlyAggregator
 
     station_ids = station_meta["station_id"].unique()
 
